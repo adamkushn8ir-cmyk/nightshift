@@ -145,12 +145,15 @@ public partial class Program;
 
 internal static class Page
 {
-    public static readonly string Html = Read();
+    /// <summary>Where the page says the shared look goes. The look itself is one file, house.css.</summary>
+    private const string HouseStyleMarker = "/*! house.css */";
 
-    private static string Read()
+    public static readonly string Html = Read("index.html").Replace(HouseStyleMarker, Read("house.css"), StringComparison.Ordinal);
+
+    private static string Read(string file)
     {
-        using var stream = typeof(Page).Assembly.GetManifestResourceStream("Nightshift.Server.index.html")
-            ?? throw new InvalidOperationException("The dashboard page is missing from this build.");
+        using var stream = typeof(Page).Assembly.GetManifestResourceStream("Nightshift.Server." + file)
+            ?? throw new InvalidOperationException($"The dashboard page is missing {file} from this build.");
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
     }

@@ -13,6 +13,7 @@
   <ItemGroup>
     <Content Remove="wwwroot/**" />
     <EmbeddedResource Include="wwwroot/index.html" LogicalName="Nightshift.Server.index.html" />
+    <EmbeddedResource Include="wwwroot/house.css" LogicalName="Nightshift.Server.house.css" />
   </ItemGroup>
 
 </Project>

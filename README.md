@@ -150,7 +150,7 @@ export NIGHTSHIFT_TEST_POSTGRES="Host=localhost;Username=postgres;Password=chang
 dotnet test
 ```
 
-The 99 tests run against a real PostgreSQL, not a stand-in, because the behaviour that matters is the database's. Among them:
+The 100 tests run against a real PostgreSQL, not a stand-in, because the behaviour that matters is the database's. Among them:
 
 - eight workers grabbing at once never get the same job
 - twenty requests with the same key, at the same moment, make one job
@@ -167,3 +167,9 @@ The 99 tests run against a real PostgreSQL, not a stand-in, because the behaviou
 - **Set `Nightshift__AllowedHosts__0`** (then `__1`, and so on) to the hosts HTTP jobs may call. Otherwise anyone who can add jobs can make the server call addresses inside your network.
 
 [MIT licence](LICENSE.txt)
+
+The typefaces are Figtree, Barlow Condensed and Geist Mono, each under the SIL Open Font License: [FONTS.txt](FONTS.txt).
+
+---
+
+<sub>More of my projects, all built to the same look: [FrontierForge](https://github.com/adamkushn8ir-cmyk/frontierforge) · [Lodestone](https://github.com/adamkushn8ir-cmyk/lodestone) · [Yardstick](https://github.com/adamkushn8ir-cmyk/yardstick) · [Offline Chatbot](https://github.com/adamkushn8ir-cmyk/offline-chatbot) · [Tidemark](https://github.com/adamkushn8ir-cmyk/tidemark) · [Baseline Studio](https://github.com/adamkushn8ir-cmyk/baseline-studio)</sub>
