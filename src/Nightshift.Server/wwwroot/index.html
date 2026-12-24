@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nightshift</title>
+<style>
+  :root {
+    --night: #0a0e1a; --panel: #111829; --raised: #18213a; --ink: #e8ecf6; --soft: #8a94ad; --line: #232d49;
+    --lamp: #f6c94c; --ok: #4ade80; --bad: #fb7185; --busy: #7aa5ff; --wait: #c4b5fd;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--night); color: var(--ink); font: 14px/1.5 var(--sans); }
+  main { max-width: 1120px; margin: 0 auto; padding: 22px 22px 60px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+  .name { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: -.01em; }
+  .moon { width: 18px; height: 18px; border-radius: 50%; box-shadow: inset -6px -2px 0 0 var(--lamp); transform: rotate(-20deg); }
+  #worker { color: var(--soft); font-size: 13px; } #worker b { color: var(--ink); font-family: var(--mono); font-weight: 600; }
+  .queues { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; }
+  .queue { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .queue h2 { margin: 0; font: 600 13px var(--mono); color: var(--soft); }
+  .big { display: flex; align-items: baseline; gap: 8px; margin: 6px 0 10px; }
+  .big b { font: 700 36px/1 var(--sans); letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+  .big span { color: var(--soft); }
+  .queue.behind .big b { color: var(--lamp); }
+  .facts { display: grid; grid-template-columns: repeat(4, auto); gap: 2px 14px; justify-content: start; font-size: 12px; color: var(--soft); }
+  .facts b { display: block; font: 600 15px var(--mono); color: var(--ink); }
+  .facts .dead b { color: var(--bad); } .facts .zero b { color: var(--soft); }
+  .flow { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin: 12px 0 22px; }
+  .flow h2 { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: var(--soft); display: flex; justify-content: space-between; }
+  .flow h2 b { color: var(--ink); font-family: var(--mono); }
+  .bars { display: flex; align-items: flex-end; gap: 3px; height: 64px; }
+  .bars i { flex: 1; background: var(--lamp); border-radius: 2px 2px 0 0; min-height: 2px; opacity: .9; }
+  .bars i.none { background: var(--line); }
+  nav { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
+  nav button { font: 600 13px var(--sans); color: var(--soft); background: none; border: 1px solid transparent; border-radius: 999px; padding: 6px 12px; cursor: pointer; }
+  nav button[aria-pressed=true] { color: var(--night); background: var(--ink); }
+  nav button:hover:not([aria-pressed=true]) { color: var(--ink); border-color: var(--line); }
+  nav .gap { flex: 1; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  th { text-align: left; font: 600 11px var(--sans); letter-spacing: .07em; text-transform: uppercase; color: var(--soft); padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  td { padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  tr.row { cursor: pointer; } tr.row:hover td { background: var(--raised); }
+  .mono { font-family: var(--mono); font-size: 13px; } .soft { color: var(--soft); }
+  .where { font-size: 12px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chip { display: inline-block; font: 700 11px/1 var(--sans); letter-spacing: .04em; text-transform: uppercase; padding: 4px 7px; border-radius: 5px; border: 1px solid currentColor; }
+  .pending { color: var(--wait); } .running { color: var(--busy); } .succeeded { color: var(--ok); } .dead { color: var(--bad); } .cancelled { color: var(--soft); }
+  .error { color: var(--bad); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .detail td { background: var(--night); }
+  .detail pre { margin: 0 0 10px; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
+  .detail .label { font: 600 11px var(--sans); letter-spacing: .07em; text-transform: uppercase; color: var(--soft); margin-bottom: 3px; }
+  .actions { display: flex; gap: 8px; margin-top: 4px; }
+  .actions button, .ghost { font: 600 13px var(--sans); color: var(--ink); background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; cursor: pointer; }
+  .actions button.primary { background: var(--lamp); border-color: var(--lamp); color: #1a1400; }
+  .actions button.danger { color: var(--bad); }
+  .empty { color: var(--soft); padding: 22px 14px; text-align: center; }
+  #problem { color: var(--bad); margin-bottom: 12px; }
+  :focus-visible { outline: 2px solid var(--lamp); outline-offset: 2px; }
+  @media (max-width: 720px) { .hide-small { display: none; } .facts { grid-template-columns: repeat(2, auto); } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="name"><span class="moon" aria-hidden="true"></span>Nightshift</div>
+    <div id="worker"></div>
+  </header>
+  <div id="problem" role="alert"></div>
+  <div class="queues" id="queues"></div>
+  <div class="flow"><h2><span>Done per minute</span><b id="rate"></b></h2><div class="bars" id="bars" role="img" aria-label="Jobs finished in each of the last 30 minutes"></div></div>
+  <nav id="tabs"></nav>
+  <div id="list"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = text => String(text ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const views = [['all', 'All'], ['pending', 'Waiting'], ['running', 'Running'], ['dead', 'Failed'], ['succeeded', 'Done'], ['cancelled', 'Cancelled'], ['schedules', 'Schedules']];
+const labels = { pending: 'Waiting', running: 'Running', succeeded: 'Done', dead: 'Failed', cancelled: 'Cancelled' };
+let view = 'all', open = null, key = '';
+try { key = sessionStorage.getItem('nightshift-key') || ''; } catch { }
+
+async function call(path, method = 'GET') {
+  const response = await fetch('/api' + path, { method, headers: key ? { Authorization: 'Bearer ' + key } : {} });
+  if (response.status === 401) {
+    key = prompt('API key') || '';
+    try { sessionStorage.setItem('nightshift-key', key); } catch { }
+    throw new Error('API key needed');
+  }
+  const body = response.status === 204 ? null : await response.json();
+  if (!response.ok) throw new Error(body.error);
+  return body;
+}
+
+function ago(when) {
+  if (!when) return '';
+  const seconds = (Date.now() - new Date(when)) / 1000, ahead = seconds < 0, s = Math.abs(seconds);
+  const text = s < 5 ? 'now' : s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : s < 129600 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' d';
+  return text === 'now' ? text : ahead ? 'in ' + text : text + ' ago';
+}
+
+function drawStats(stats) {
+  const w = stats.worker;
+  $('worker').innerHTML = `<b>${w.running}</b> of <b>${w.concurrency}</b> busy`;
+  $('queues').innerHTML = stats.queues.map(q => {
+    const fact = (name, value, kind = '') => `<div class="${kind} ${value ? '' : 'zero'}"><b>${value.toLocaleString()}</b>${name}</div>`;
+    return `<div class="queue ${q.oldestWaitSeconds > 30 ? 'behind' : ''}"><h2>${esc(q.queue)}</h2>
+      <div class="big"><b>${q.ready.toLocaleString()}</b><span>waiting${q.oldestWaitSeconds > 5 ? ' · oldest ' + Math.round(q.oldestWaitSeconds) + ' s' : ''}</span></div>
+      <div class="facts">${fact('running', q.running)}${fact('retrying', q.retrying)}${fact('later', q.scheduled)}${fact('failed', q.dead, 'dead')}</div></div>`;
+  }).join('') || '<div class="queue"><h2>default</h2><div class="big"><b>0</b><span>waiting</span></div></div>';
+  const top = Math.max(1, ...stats.donePerMinute);
+  $('bars').innerHTML = stats.donePerMinute.map(n => `<i class="${n ? '' : 'none'}" style="height:${Math.max(3, 100 * n / top)}%" title="${n}"></i>`).join('');
+  $('rate').textContent = stats.donePerMinute.at(-2)?.toLocaleString() ?? '0';
+}
+
+function drawTabs() {
+  $('tabs').innerHTML = views.map(([id, name]) => (id === 'schedules' ? '<span class="gap"></span>' : '') + `<button data-view="${id}" aria-pressed="${view === id}">${name}</button>`).join('');
+}
+
+// For a job that calls a web address, where it calls is the useful thing to see.
+function target(job) {
+  try {
+    if (job.type !== 'http' || !job.payload.url) return '';
+    const url = new URL(job.payload.url);
+    return `<div class="soft where">${esc((job.payload.method || 'POST').toUpperCase())} ${esc(url.host.replace(/:\d+$/, '') + url.pathname)}</div>`;
+  } catch { return ''; }
+}
+
+function drawJobs(jobs) {
+  if (!jobs.length) { $('list').innerHTML = '<div class="empty">None</div>'; return; }
+  $('list').innerHTML = `<table><thead><tr><th>Job</th><th>Type</th><th class="hide-small">Queue</th><th>Status</th><th>Tries</th><th class="hide-small">When</th></tr></thead><tbody>` + jobs.map(job => {
+    const when = job.status === 'pending' ? job.runAt : job.finishedAt || job.startedAt || job.createdAt;
+    const row = `<tr class="row" data-id="${job.id}" tabindex="0"><td class="mono">${job.id}</td><td class="mono">${esc(job.type)}${target(job)}</td><td class="mono soft hide-small">${esc(job.queue)}</td>
+      <td><span class="chip ${job.status}">${labels[job.status]}</span></td><td class="mono">${job.attempts} of ${job.maxAttempts}</td><td class="soft hide-small">${ago(when)}</td></tr>`;
+    if (open !== job.id) return row;
+    const buttons = [
+      ['dead', 'cancelled'].includes(job.status) ? `<button class="primary" data-do="retry">Retry</button>` : '',
+      job.status === 'pending' ? `<button data-do="cancel">Cancel</button>` : '',
+      job.status !== 'running' ? `<button class="danger" data-do="delete">Delete</button>` : '',
+    ].join('');
+    return row + `<tr class="detail" data-id="${job.id}"><td colspan="6">
+      ${job.lastError ? `<div class="label">Last error</div><pre style="color:var(--bad)">${esc(job.lastError)}</pre>` : ''}
+      <div class="label">Payload</div><pre>${esc(JSON.stringify(job.payload, null, 2))}</pre>
+      <div class="actions">${buttons}</div></td></tr>`;
+  }).join('') + '</tbody></table>';
+}
+
+function drawSchedules(schedules) {
+  if (!schedules.length) { $('list').innerHTML = '<div class="empty">None</div>'; return; }
+  $('list').innerHTML = `<table><thead><tr><th>Schedule</th><th>When</th><th class="hide-small">Job</th><th>Next</th><th></th></tr></thead><tbody>` + schedules.map(s =>
+    `<tr data-name="${esc(s.name)}"><td class="mono">${esc(s.name)}</td><td class="mono">${esc(s.cron)}<div class="soft">${esc(s.timeZone)}</div></td><td class="mono soft hide-small">${esc(s.type)}</td>
+     <td>${s.enabled ? ago(s.nextRunAt) : '<span class="soft">Paused</span>'}</td>
+     <td><div class="actions" style="justify-content:flex-end;margin:0"><button data-do="run">Run now</button><button data-do="${s.enabled ? 'pause' : 'resume'}">${s.enabled ? 'Pause' : 'Resume'}</button><button class="danger" data-do="delete">Delete</button></div></td></tr>`).join('') + '</tbody></table>';
+}
+
+async function refresh() {
+  try {
+    drawStats(await call('/stats'));
+    if (view === 'schedules') drawSchedules(await call('/schedules'));
+    else drawJobs(await call('/jobs?limit=60' + (view === 'all' ? '' : '&status=' + view)));
+    $('problem').textContent = '';
+  } catch (error) { $('problem').textContent = error.message; }
+}
+
+$('tabs').onclick = event => { const b = event.target.closest('button'); if (b) { view = b.dataset.view; open = null; drawTabs(); refresh(); } };
+$('list').onclick = async event => {
+  const button = event.target.closest('button[data-do]'), row = event.target.closest('tr');
+  if (!row) return;
+  try {
+    if (button && row.dataset.name) {
+      const name = encodeURIComponent(row.dataset.name), action = button.dataset.do;
+      if (action === 'delete') { if (confirm(`Delete schedule "${row.dataset.name}"? This can't be undone.`)) await call('/schedules/' + name, 'DELETE'); }
+      else await call(`/schedules/${name}/${action}`, 'POST');
+    } else if (button) {
+      const id = row.dataset.id, action = button.dataset.do;
+      if (action === 'delete') { if (confirm(`Delete job ${id}? This can't be undone.`)) { await call('/jobs/' + id, 'DELETE'); open = null; } }
+      else await call(`/jobs/${id}/${action}`, 'POST');
+    } else if (row.classList.contains('row')) {
+      open = open === +row.dataset.id ? null : +row.dataset.id;
+    }
+  } catch (error) { $('problem').textContent = error.message; return; }
+  refresh();
+};
+$('list').onkeydown = event => { if (event.key === 'Enter' && event.target.classList.contains('row')) event.target.click(); };
+drawTabs(); refresh(); setInterval(refresh, 2000);
+</script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/bench/">
+    <Project Path="bench/Nightshift.Bench/Nightshift.Bench.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Nightshift.Server/Nightshift.Server.csproj" />
+    <Project Path="src/Nightshift/Nightshift.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Nightshift.Tests/Nightshift.Tests.csproj" />
+  </Folder>
+</Solution>

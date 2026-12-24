@@ -1,0 +1,33 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: nightshift
+          POSTGRES_USER: nightshift
+          POSTGRES_PASSWORD: ci-only-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U nightshift -d nightshift"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      NIGHTSHIFT_TEST_POSTGRES: Host=localhost;Port=5432;Database=nightshift;Username=nightshift;Password=ci-only-password
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build Nightshift.slnx
+      - run: dotnet test Nightshift.slnx --no-build
