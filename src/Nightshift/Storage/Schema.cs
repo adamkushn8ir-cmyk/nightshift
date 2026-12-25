@@ -6,6 +6,12 @@ internal static class Schema
     public static string Create(string schema) => $"""
         create schema if not exists {schema};
 
+        create table if not exists {schema}.workflows (
+            id         bigint generated always as identity primary key,
+            name       text        not null,
+            created_at timestamptz not null default now()
+        );
+
         create table if not exists {schema}.jobs (
             id           bigint generated always as identity primary key,
             queue        text        not null,
@@ -23,8 +29,36 @@ internal static class Schema
             created_at   timestamptz not null default now(),
             started_at   timestamptz,
             finished_at  timestamptz,
-            constraint jobs_status check (status in ('pending', 'running', 'succeeded', 'dead', 'cancelled'))
+            workflow_id  bigint references {schema}.workflows (id) on delete cascade,
+            step         text,
+            waiting_on   integer     not null default 0,
+            constraint jobs_status check (status in ('pending', 'blocked', 'running', 'succeeded', 'dead', 'cancelled'))
         );
+
+        -- A database made by an earlier version has the jobs table already, without workflows.
+        alter table {schema}.jobs add column if not exists workflow_id bigint references {schema}.workflows (id) on delete cascade;
+        alter table {schema}.jobs add column if not exists step text;
+        alter table {schema}.jobs add column if not exists waiting_on integer not null default 0;
+        do $$
+        begin
+            if not exists (
+                select 1 from pg_constraint
+                where conname = 'jobs_status' and conrelid = '{schema}.jobs'::regclass and pg_get_constraintdef(oid) like '%blocked%'
+            ) then
+                alter table {schema}.jobs drop constraint if exists jobs_status;
+                alter table {schema}.jobs add constraint jobs_status check (status in ('pending', 'blocked', 'running', 'succeeded', 'dead', 'cancelled'));
+            end if;
+        end $$;
+
+        -- Which job waits for which. A job is blocked until every job it depends on has succeeded.
+        create table if not exists {schema}.job_dependencies (
+            job_id     bigint not null references {schema}.jobs (id) on delete cascade,
+            depends_on bigint not null references {schema}.jobs (id) on delete cascade,
+            primary key (job_id, depends_on)
+        );
+        create index if not exists job_dependencies_parent on {schema}.job_dependencies (depends_on);
+        create index if not exists jobs_workflow on {schema}.jobs (workflow_id) where workflow_id is not null;
+        create index if not exists jobs_blocked on {schema}.jobs (id) where status = 'blocked';
 
         -- The one index a worker's "what is next?" walks, already in the order it wants.
         create index if not exists jobs_ready on {schema}.jobs (queue, priority desc, run_at, id) where status = 'pending';

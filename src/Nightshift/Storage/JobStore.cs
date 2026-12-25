@@ -12,7 +12,7 @@ public sealed class JobStore : IAsyncDisposable
 {
     public const string Channel = "nightshift_jobs";
 
-    private const string Columns = "id, queue, type, payload, status, priority, run_at, attempts, max_attempts, unique_key, locked_by, locked_until, last_error, created_at, started_at, finished_at";
+    private const string Columns = "id, queue, type, payload, status, priority, run_at, attempts, max_attempts, unique_key, locked_by, locked_until, last_error, created_at, started_at, finished_at, workflow_id, step, waiting_on";
 
     private readonly NpgsqlDataSource _database;
     private readonly bool _ownsDatabase;
@@ -113,12 +113,72 @@ public sealed class JobStore : IAsyncDisposable
         return [.. jobs.OrderByDescending(job => job.Priority).ThenBy(job => job.RunAt).ThenBy(job => job.Id)];
     }
 
-    /// <summary>Marks a job done. Returns false if it is no longer this worker's, in which case another worker has it and its result stands.</summary>
-    public async Task<bool> CompleteAsync(long id, string worker, CancellationToken cancellation = default) =>
-        await Execute($"""
+    /// <summary>
+    /// Marks a job done, and in the same statement lets go of any step that was waiting for it.
+    /// Returns false if the job is no longer this worker's, in which case another worker has it and
+    /// its result stands.
+    ///
+    /// Each waiting step counts the steps it still waits for. Two of those finishing at the same
+    /// moment both update that one row, so the second waits for the first and then counts down from
+    /// what the first left: the step is let go exactly once, by whichever finishes last.
+    /// </summary>
+    public async Task<bool> CompleteAsync(long id, string worker, CancellationToken cancellation = default)
+    {
+        await using var command = _database.CreateCommand($"""
+            with done as (
+                update {_schema}.jobs set status = 'succeeded', finished_at = now(), locked_by = null, locked_until = null, last_error = null
+                where id = $1 and locked_by = $2 and status = 'running'
+                returning id
+            ),
+            freed as (
+                update {_schema}.jobs next
+                set waiting_on = next.waiting_on - 1,
+                    status = case when next.waiting_on <= 1 then 'pending' else 'blocked' end,
+                    run_at = case when next.waiting_on <= 1 then now() else next.run_at end
+                from {_schema}.job_dependencies link, done
+                where link.depends_on = done.id and next.id = link.job_id and next.status = 'blocked'
+                returning next.queue, next.status
+            )
+            select (select count(*) from done), (select count(pg_notify('{Channel}', queue)) from freed where status = 'pending')
+            """);
+        command.Parameters.AddWithValue(id);
+        command.Parameters.AddWithValue(worker);
+        await using var reader = await command.ExecuteReaderAsync(cancellation);
+        return await reader.ReadAsync(cancellation) && reader.GetInt64(0) == 1;
+    }
+
+    /// <summary>
+    /// Marks done a job the caller already holds. Only a step of a workflow can have anything waiting
+    /// for it, so any other job takes the short statement and pays nothing for workflows existing.
+    /// </summary>
+    public async Task<bool> CompleteAsync(Job job, string worker, CancellationToken cancellation = default)
+    {
+        if (job.WorkflowId is not null) return await CompleteAsync(job.Id, worker, cancellation);
+        return await Execute($"""
             update {_schema}.jobs set status = 'succeeded', finished_at = now(), locked_by = null, locked_until = null, last_error = null
             where id = $1 and locked_by = $2 and status = 'running'
-            """, cancellation, id, worker) == 1;
+            """, cancellation, job.Id, worker) == 1;
+    }
+
+    /// <summary>
+    /// Lets go of any step whose earlier steps have all succeeded but which is still marked as
+    /// waiting. <see cref="CompleteAsync"/> normally does this the moment the last one finishes. This
+    /// is the safety net behind it, run every few seconds: it goes by what the earlier steps actually
+    /// are, not by the count, so a count that was ever left too high cannot strand a step.
+    /// </summary>
+    public Task<int> ReleaseReadyStepsAsync(CancellationToken cancellation = default) =>
+        Execute($"""
+            with ready as (
+                update {_schema}.jobs step
+                set status = 'pending', waiting_on = 0, run_at = now()
+                where step.status = 'blocked' and not exists (
+                    select 1 from {_schema}.job_dependencies link
+                    join {_schema}.jobs earlier on earlier.id = link.depends_on
+                    where link.job_id = step.id and earlier.status <> 'succeeded')
+                returning step.queue
+            )
+            select pg_notify('{Channel}', queue) from ready
+            """, cancellation, scalarRows: true);
 
     /// <summary>
     /// Records a failed try. The job waits and goes again, unless it is out of tries or
@@ -186,8 +246,21 @@ public sealed class JobStore : IAsyncDisposable
             where status = 'running' and locked_until < now()
             """, cancellation);
 
-    public Task<int> PurgeFinishedAsync(CancellationToken cancellation = default) =>
-        Execute($"delete from {_schema}.jobs where status in ('succeeded', 'cancelled') and finished_at < now() - $1", cancellation, Options.KeepFinishedFor);
+    /// <summary>
+    /// Clears out old finished jobs. A workflow goes all at once or not at all: its finished steps
+    /// are kept for as long as any step is unfinished, so its history never has holes in it.
+    /// </summary>
+    public async Task<int> PurgeFinishedAsync(CancellationToken cancellation = default)
+    {
+        var jobs = await Execute($"delete from {_schema}.jobs where workflow_id is null and status in ('succeeded', 'cancelled') and finished_at < now() - $1", cancellation, Options.KeepFinishedFor);
+        var workflows = await Execute($"""
+            delete from {_schema}.workflows flow
+            where flow.created_at < now() - $1 and not exists (
+                select 1 from {_schema}.jobs step
+                where step.workflow_id = flow.id and (step.status not in ('succeeded', 'cancelled') or step.finished_at >= now() - $1))
+            """, cancellation, Options.KeepFinishedFor);
+        return jobs + workflows;
+    }
 
     public async Task<Job?> GetAsync(long id, CancellationToken cancellation = default)
     {
@@ -212,9 +285,13 @@ public sealed class JobStore : IAsyncDisposable
         return await ReadJobs(command, cancellation);
     }
 
-    /// <summary>Stops a job that has not started. A running job cannot be cancelled from here: its worker owns it.</summary>
+    /// <summary>
+    /// Stops a job that has not started. A running job cannot be cancelled from here: its worker owns
+    /// it. Nor can one step of a workflow, because the steps after it would wait for ever: cancel the
+    /// workflow instead.
+    /// </summary>
     public async Task<bool> CancelAsync(long id, CancellationToken cancellation = default) =>
-        await Execute($"update {_schema}.jobs set status = 'cancelled', finished_at = now() where id = $1 and status = 'pending'", cancellation, id) == 1;
+        await Execute($"update {_schema}.jobs set status = 'cancelled', finished_at = now() where id = $1 and status = 'pending' and workflow_id is null", cancellation, id) == 1;
 
     /// <summary>Gives a dead or cancelled job a fresh set of tries, starting now.</summary>
     public async Task<bool> RetryAsync(long id, CancellationToken cancellation = default)
@@ -224,7 +301,7 @@ public sealed class JobStore : IAsyncDisposable
             return await Execute($"""
                 with revived as (
                     update {_schema}.jobs set status = 'pending', attempts = 0, run_at = now(), finished_at = null, last_error = null
-                    where id = $1 and status in ('dead', 'cancelled')
+                    where id = $1 and (status = 'dead' or (status = 'cancelled' and workflow_id is null))
                     returning queue
                 )
                 select pg_notify('{Channel}', queue) from revived
@@ -236,8 +313,9 @@ public sealed class JobStore : IAsyncDisposable
         }
     }
 
+    /// <summary>Removes a job that is not running. A step of a workflow goes only when its whole workflow is deleted.</summary>
     public async Task<bool> DeleteAsync(long id, CancellationToken cancellation = default) =>
-        await Execute($"delete from {_schema}.jobs where id = $1 and status <> 'running'", cancellation, id) == 1;
+        await Execute($"delete from {_schema}.jobs where id = $1 and status <> 'running' and workflow_id is null", cancellation, id) == 1;
 
     public async Task<IReadOnlyList<QueueStats>> StatsAsync(CancellationToken cancellation = default)
     {
@@ -249,7 +327,8 @@ public sealed class JobStore : IAsyncDisposable
                    count(*) filter (where status = 'running'),
                    count(*) filter (where status = 'dead'),
                    count(*) filter (where status = 'succeeded' and finished_at > now() - interval '1 hour'),
-                   extract(epoch from now() - min(run_at) filter (where status = 'pending' and run_at <= now()))
+                   extract(epoch from now() - min(run_at) filter (where status = 'pending' and run_at <= now())),
+                   count(*) filter (where status = 'blocked')
             from {_schema}.jobs group by queue order by queue
             """);
         var stats = new List<QueueStats>();
@@ -257,7 +336,7 @@ public sealed class JobStore : IAsyncDisposable
         while (await reader.ReadAsync(cancellation))
         {
             stats.Add(new QueueStats(reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6),
-                reader.IsDBNull(7) ? 0 : Convert.ToDouble(reader.GetValue(7))));
+                reader.IsDBNull(7) ? 0 : Convert.ToDouble(reader.GetValue(7)), reader.GetInt64(8)));
         }
         return stats;
     }
@@ -294,10 +373,13 @@ public sealed class JobStore : IAsyncDisposable
                 reader.IsDBNull(9) ? null : reader.GetString(9), reader.IsDBNull(10) ? null : reader.GetString(10),
                 reader.IsDBNull(11) ? null : reader.GetFieldValue<DateTimeOffset>(11), reader.IsDBNull(12) ? null : reader.GetString(12),
                 reader.GetFieldValue<DateTimeOffset>(13),
-                reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14), reader.IsDBNull(15) ? null : reader.GetFieldValue<DateTimeOffset>(15)));
+                reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14), reader.IsDBNull(15) ? null : reader.GetFieldValue<DateTimeOffset>(15),
+                reader.IsDBNull(16) ? null : reader.GetInt64(16), reader.IsDBNull(17) ? null : reader.GetString(17), reader.GetInt32(18)));
         }
         return jobs;
     }
+
+    internal string SchemaName => _schema;
 
     internal async Task<int> Execute(string sql, CancellationToken cancellation, params object[] parameters) => await Execute(sql, cancellation, scalarRows: false, parameters);
 
@@ -332,4 +414,5 @@ public sealed class JobStore : IAsyncDisposable
 /// <param name="Scheduled">Set to run later.</param>
 /// <param name="Retrying">Failed at least once and waiting for another try.</param>
 /// <param name="OldestWaitSeconds">How long the longest-waiting ready job has been waiting. A number that keeps growing means the workers cannot keep up.</param>
-public sealed record QueueStats(string Queue, long Ready, long Scheduled, long Retrying, long Running, long Dead, long DoneLastHour, double OldestWaitSeconds);
+/// <param name="Blocked">Steps of workflows that are waiting for earlier steps.</param>
+public sealed record QueueStats(string Queue, long Ready, long Scheduled, long Retrying, long Running, long Dead, long DoneLastHour, double OldestWaitSeconds, long Blocked = 0);

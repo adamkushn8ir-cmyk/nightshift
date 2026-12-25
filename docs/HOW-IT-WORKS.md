@@ -102,6 +102,38 @@ If every worker was down for three hours, an every-minute schedule runs once whe
 
 Times are read in the schedule's own time zone. "9am in London" stays at 9am when the clocks change. A time that does not exist on the day clocks go forward is skipped, and a time that happens twice when they go back counts once.
 
+## Workflows
+
+[`WorkflowStore.cs`](../src/Nightshift/Storage/WorkflowStore.cs) · [`JobStore.CompleteAsync`](../src/Nightshift/Storage/JobStore.cs)
+
+A workflow is a set of jobs with an order to them: charge the card, then pack and print the label side by side, then ship once both are done. Each step is an ordinary job. What is new is one small table saying which job waits for which, and one more status, `blocked`.
+
+**Adding one.** Every step and every "comes after" goes in with a single statement, so a workflow is either all there or not there at all. Steps that wait for nothing start as `pending`, and a worker can take them at once. The rest start as `blocked`, holding a count of the steps they are waiting for. Before any of that, the steps are checked in memory: a step that names one that does not exist, or three that wait on each other in a loop, are refused with a sentence that says which.
+
+**Letting the next step go.** A worker never sees a blocked job, because the query that takes jobs only looks at `pending`. When a step finishes, the same statement that marks it done also counts down every step that was waiting for it:
+
+```sql
+with done as (
+    update jobs set status = 'succeeded' ... where id = $1 and locked_by = $2 and status = 'running'
+    returning id
+)
+update jobs next
+set waiting_on = next.waiting_on - 1,
+    status = case when next.waiting_on <= 1 then 'pending' else 'blocked' end
+from job_dependencies link, done
+where link.depends_on = done.id and next.id = link.job_id and next.status = 'blocked'
+```
+
+The hard case is two steps finishing in the same instant, with a third waiting for both. If each looked at the other, each would see it still running, and neither would let the third go. Counting avoids that. Both update the same row, so PostgreSQL makes the second wait for the first and then count down from what the first left. The third step is let go exactly once, by whichever finishes last. A test does this forty times with two threads released together.
+
+**What it costs everything else.** Nothing. Only a step of a workflow can have anything waiting for it, so a job that is not a step is finished with the short statement it always was. Measured before and after on the same machine, plain jobs run at the same rate.
+
+**The safety net.** Housekeeping also runs a second statement every couple of seconds: let go of any blocked step whose earlier steps have all succeeded. It goes by what those steps actually are, not by the count. In normal running it finds nothing. It is there so that a count left too high, by anything, costs a two-second wait and not a step stuck for ever.
+
+**When a step fails.** A step that runs out of tries is marked failed, as any job would be, and the steps after it simply stay blocked. Nothing has to be undone. Retry the step, or the whole workflow, and it carries on from there without redoing what succeeded. Cancelling a workflow stops everything that has not started. A step that was already running is left to finish, and its finishing lets nothing go, because the steps after it are no longer blocked but cancelled.
+
+One step cannot be cancelled or deleted on its own. The steps after it would wait for ever, so that is done to the workflow as a whole.
+
 ## Shutting down
 
 When the application stops, the worker stops taking jobs and gives running ones 20 seconds. Anything still going is handed back as if it had never been taken: no try is used up, and another worker picks it up straight away.

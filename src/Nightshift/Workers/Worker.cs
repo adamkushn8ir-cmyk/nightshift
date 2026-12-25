@@ -85,7 +85,7 @@ public sealed class Worker(JobStore store, ScheduleStore schedules, HandlerRegis
             await using var scope = scopes.CreateAsyncScope();
             await handler(scope.ServiceProvider, job, running.Cancellation.Token);
 
-            if (!await store.CompleteAsync(job.Id, Name)) log.LogWarning("Job {Id} finished, but another worker had already taken it over.", job.Id);
+            if (!await store.CompleteAsync(job, Name)) log.LogWarning("Job {Id} finished, but another worker had already taken it over.", job.Id);
         }
         catch (OperationCanceledException) when (running.LeaseLost)
         {
@@ -175,6 +175,7 @@ public sealed class Worker(JobStore store, ScheduleStore schedules, HandlerRegis
                 }
 
                 if (await store.RecoverAbandonedAsync(stopping) > 0) Wake();
+                if (await store.ReleaseReadyStepsAsync(stopping) > 0) Wake();
                 if (await schedules.EnqueueDueAsync(stopping) > 0) Wake();
 
                 if (DateTimeOffset.UtcNow - lastPurge > TimeSpan.FromMinutes(10))

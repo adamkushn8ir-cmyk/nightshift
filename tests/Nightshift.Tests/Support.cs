@@ -16,6 +16,7 @@ public sealed class Db : IAsyncLifetime
     public string Schema { get; } = "t_" + Guid.NewGuid().ToString("N")[..16];
     public JobStore Store { get; private set; } = null!;
     public ScheduleStore Schedules { get; private set; } = null!;
+    public WorkflowStore Workflows { get; private set; } = null!;
 
     public NightshiftOptions Options(Action<NightshiftOptions>? change = null)
     {
@@ -35,6 +36,7 @@ public sealed class Db : IAsyncLifetime
     {
         Store = new JobStore(Options());
         Schedules = new ScheduleStore(Store);
+        Workflows = new WorkflowStore(Store);
         await Store.MigrateAsync();
     }
 

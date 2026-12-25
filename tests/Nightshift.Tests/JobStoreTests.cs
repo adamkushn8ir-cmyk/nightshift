@@ -7,7 +7,7 @@ public sealed class JobStoreTests(Db db) : IClassFixture<Db>, IAsyncLifetime
     private static readonly string[] Default = ["default"];
 
     // Each test starts with empty tables; the schema itself is shared across the class to keep the suite quick.
-    public Task InitializeAsync() => db.Sql("truncate {jobs}");
+    public Task InitializeAsync() => db.Sql("truncate {jobs} cascade");
     public Task DisposeAsync() => Task.CompletedTask;
 
     [Fact]

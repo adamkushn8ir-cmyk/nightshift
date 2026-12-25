@@ -87,7 +87,7 @@ api.MapPost("/jobs", async (NewJob request, JobStore store, CancellationToken ca
 api.MapGet("/jobs", async (JobStore store, string? status, string? queue, string? type, long? before, int? limit, CancellationToken cancellation) =>
 {
     JobStatus? wanted = null;
-    if (status is not null) wanted = Enum.TryParse<JobStatus>(status, ignoreCase: true, out var parsed) ? parsed : throw new ArgumentException("status is one of pending, running, succeeded, dead, cancelled.");
+    if (status is not null) wanted = Enum.TryParse<JobStatus>(status, ignoreCase: true, out var parsed) ? parsed : throw new ArgumentException("status is one of pending, blocked, running, succeeded, dead, cancelled.");
     return await store.ListAsync(wanted, queue, type, before, limit ?? 50, cancellation);
 });
 
@@ -95,13 +95,44 @@ api.MapGet("/jobs/{id:long}", async (long id, JobStore store, CancellationToken 
     await store.GetAsync(id, cancellation) is { } job ? Results.Ok(job) : NoJob(id));
 
 api.MapPost("/jobs/{id:long}/retry", async (long id, JobStore store, CancellationToken cancellation) =>
-    await store.RetryAsync(id, cancellation) ? Results.Ok(await store.GetAsync(id, cancellation)) : await Refuse(store, id, "Only a dead or cancelled job can be retried.", cancellation));
+    await store.RetryAsync(id, cancellation) ? Results.Ok(await store.GetAsync(id, cancellation)) : await Refuse(store, id, "Only a dead or cancelled job can be retried.", "retry", cancellation));
 
 api.MapPost("/jobs/{id:long}/cancel", async (long id, JobStore store, CancellationToken cancellation) =>
-    await store.CancelAsync(id, cancellation) ? Results.Ok(await store.GetAsync(id, cancellation)) : await Refuse(store, id, "Only a job that has not started can be cancelled.", cancellation));
+    await store.CancelAsync(id, cancellation) ? Results.Ok(await store.GetAsync(id, cancellation)) : await Refuse(store, id, "Only a job that has not started can be cancelled.", "cancel", cancellation));
 
 api.MapDelete("/jobs/{id:long}", async (long id, JobStore store, CancellationToken cancellation) =>
-    await store.DeleteAsync(id, cancellation) ? Results.NoContent() : await Refuse(store, id, "A running job cannot be deleted.", cancellation));
+    await store.DeleteAsync(id, cancellation) ? Results.NoContent() : await Refuse(store, id, "A running job cannot be deleted.", "delete", cancellation));
+
+api.MapPost("/workflows", async (NewWorkflow request, WorkflowStore workflows, CancellationToken cancellation) =>
+{
+    var definition = new WorkflowDefinition(request.Name ?? "", [.. (request.Steps ?? []).Select(step => new WorkflowStep(
+        step.Name ?? "", step.Type ?? "", step.Payload ?? JsonSerializer.SerializeToElement(new { }), step.After ?? [],
+        step.Queue ?? "default", step.MaxAttempts ?? 5, step.Priority ?? 0))]);
+    var started = await workflows.StartAsync(definition, cancellation);
+    return Results.Created($"/api/workflows/{started.Id}", await workflows.GetAsync(started.Id, cancellation));
+});
+
+// With ?steps=true each workflow comes with its steps, which is what the dashboard draws.
+api.MapGet("/workflows", async (WorkflowStore workflows, long? before, int? limit, bool? steps, CancellationToken cancellation) =>
+    steps == true ? Results.Ok(await workflows.ListWithStepsAsync(limit ?? 20, cancellation)) : Results.Ok(await workflows.ListAsync(before, limit ?? 50, cancellation)));
+
+api.MapGet("/workflows/{id:long}", async (long id, WorkflowStore workflows, CancellationToken cancellation) =>
+    await workflows.GetAsync(id, cancellation) is { } workflow ? Results.Ok(workflow) : NoWorkflow(id));
+
+api.MapPost("/workflows/{id:long}/{action:regex(^(cancel|retry)$)}", async (long id, string action, WorkflowStore workflows, CancellationToken cancellation) =>
+{
+    if (!await workflows.ExistsAsync(id, cancellation)) return NoWorkflow(id);
+    var changed = action == "cancel" ? await workflows.CancelAsync(id, cancellation) : await workflows.RetryAsync(id, cancellation);
+    return changed > 0
+        ? Results.Ok(await workflows.GetAsync(id, cancellation))
+        : Results.Conflict(new { error = action == "cancel" ? "No step of this workflow is still waiting to start." : "No step of this workflow has failed or been cancelled." });
+});
+
+api.MapDelete("/workflows/{id:long}", async (long id, WorkflowStore workflows, CancellationToken cancellation) =>
+{
+    if (await workflows.DeleteAsync(id, cancellation)) return Results.NoContent();
+    return await workflows.ExistsAsync(id, cancellation) ? Results.Conflict(new { error = "A workflow cannot be deleted while one of its steps is running." }) : NoWorkflow(id);
+});
 
 api.MapGet("/stats", async (JobStore store, Worker worker, HandlerRegistry handlers, CancellationToken cancellation) => new
 {
@@ -134,10 +165,22 @@ return 0;
 static IResult NoJob(long id) => Results.NotFound(new { error = $"There is no job {id}." });
 static IResult NoSchedule(string name) => Results.NotFound(new { error = $"There is no schedule '{name}'." });
 
-static async Task<IResult> Refuse(JobStore store, long id, string reason, CancellationToken cancellation) =>
-    await store.GetAsync(id, cancellation) is null ? NoJob(id) : Results.Conflict(new { error = reason });
+static IResult NoWorkflow(long id) => Results.NotFound(new { error = $"There is no workflow {id}." });
+
+static async Task<IResult> Refuse(JobStore store, long id, string reason, string action, CancellationToken cancellation)
+{
+    if (await store.GetAsync(id, cancellation) is not { } job) return NoJob(id);
+    // One step cannot be taken out of a workflow: the steps after it would wait for ever.
+    if (job.WorkflowId is { } workflow && (action != "retry" || job.Status == JobStatus.Cancelled))
+        return Results.Conflict(new { error = $"This job is a step in workflow {workflow}. {char.ToUpperInvariant(action[0])}{action[1..]} the workflow instead." });
+    return Results.Conflict(new { error = reason });
+}
 
 public sealed record NewJob(string? Type, JsonElement? Payload, string? Queue, int? Priority, DateTimeOffset? RunAt, double? DelaySeconds, int? MaxAttempts, string? UniqueKey);
+
+public sealed record NewWorkflow(string? Name, List<NewStep>? Steps);
+
+public sealed record NewStep(string? Name, string? Type, JsonElement? Payload, string[]? After, string? Queue, int? MaxAttempts, int? Priority);
 
 public sealed record NewSchedule(string? Cron, string? Type, JsonElement? Payload, string? Queue, string? TimeZone, int? MaxAttempts, bool? Enabled);
 

@@ -156,4 +156,78 @@ public sealed class ApiTests : IAsyncLifetime
         Assert.Contains("class=\"hs-bar\"", page);
         Assert.DoesNotContain("/*! house.css */", page);
     }
+
+    private static object OrderWorkflow() => new
+    {
+        name = "order-7",
+        steps = new object[]
+        {
+            new { name = "charge", type = "http", payload = new { url = "https://shop.example/charge" } },
+            new { name = "pack", type = "http", payload = new { url = "https://shop.example/pack" }, after = new[] { "charge" } },
+            new { name = "receipt", type = "http", payload = new { url = "https://shop.example/receipt" }, after = new[] { "charge", "pack" }, maxAttempts = 2 },
+        },
+    };
+
+    [Fact]
+    public async Task AWorkflowAddedOverHttp_CanBeReadListedCancelledRetriedAndDeleted()
+    {
+        var client = Start();
+
+        var created = await client.PostAsJsonAsync("/api/workflows", OrderWorkflow());
+        var workflow = await Json(created);
+        var id = workflow.GetProperty("id").GetInt64();
+        var listed = await Json(await client.GetAsync("/api/workflows"));
+        var blockedJobs = await Json(await client.GetAsync("/api/jobs?status=blocked"));
+        var cancelled = await Json(await client.PostAsync($"/api/workflows/{id}/cancel", null));
+        var cancelAgain = await client.PostAsync($"/api/workflows/{id}/cancel", null);
+        var retried = await Json(await client.PostAsync($"/api/workflows/{id}/retry", null));
+        var deleted = await client.DeleteAsync($"/api/workflows/{id}");
+        var gone = await client.GetAsync($"/api/workflows/{id}");
+
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        Assert.Equal(("order-7", "waiting"), (workflow.GetProperty("name").GetString(), workflow.GetProperty("status").GetString()));
+        Assert.Equal(["pending", "blocked", "blocked"], workflow.GetProperty("steps").EnumerateArray().Select(step => step.GetProperty("status").GetString()));
+        Assert.Equal(["charge", "pack"], workflow.GetProperty("steps")[2].GetProperty("after").EnumerateArray().Select(name => name.GetString()));
+        Assert.Equal(2, workflow.GetProperty("steps")[2].GetProperty("maxAttempts").GetInt32());
+        Assert.Equal((id, 3, 0), (listed[0].GetProperty("id").GetInt64(), listed[0].GetProperty("steps").GetInt32(), listed[0].GetProperty("done").GetInt32()));
+        Assert.Equal(2, blockedJobs.GetArrayLength());
+        Assert.Equal(id, blockedJobs[0].GetProperty("workflowId").GetInt64());
+        Assert.Equal("cancelled", cancelled.GetProperty("status").GetString());
+        Assert.Equal(HttpStatusCode.Conflict, cancelAgain.StatusCode);
+        Assert.Equal(["pending", "blocked", "blocked"], retried.GetProperty("steps").EnumerateArray().Select(step => step.GetProperty("status").GetString()));
+        Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, gone.StatusCode);
+    }
+
+    [Fact]
+    public async Task AMistakeInAWorkflow_IsAnsweredInTermsOfItsOwnSteps()
+    {
+        var client = Start();
+
+        var loop = await client.PostAsJsonAsync("/api/workflows", new { name = "round", steps = new[] { new { name = "a", type = "http", after = new[] { "b" } }, new { name = "b", type = "http", after = new[] { "a" } } } });
+        var nameless = await client.PostAsJsonAsync("/api/workflows", new { steps = new[] { new { name = "a", type = "http" } } });
+        var missing = await client.GetAsync("/api/workflows/999999");
+
+        Assert.Equal(HttpStatusCode.BadRequest, loop.StatusCode);
+        Assert.Equal("These steps wait on each other in a loop, so none could ever start: a, b.", (await Json(loop)).GetProperty("error").GetString());
+        Assert.Equal("A workflow needs a name.", (await Json(nameless)).GetProperty("error").GetString());
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.Equal(0, (await Json(await client.GetAsync("/api/workflows"))).GetArrayLength());
+    }
+
+    [Fact]
+    public async Task CancellingOrDeletingOneStep_IsRefused_AndSaysToActOnTheWorkflow()
+    {
+        var client = Start();
+        var workflow = await Json(await client.PostAsJsonAsync("/api/workflows", OrderWorkflow()));
+        var id = workflow.GetProperty("id").GetInt64();
+        var charge = workflow.GetProperty("steps")[0].GetProperty("jobId").GetInt64();
+
+        var cancel = await client.PostAsync($"/api/jobs/{charge}/cancel", null);
+        var delete = await client.DeleteAsync($"/api/jobs/{charge}");
+
+        Assert.Equal(HttpStatusCode.Conflict, cancel.StatusCode);
+        Assert.Equal($"This job is a step in workflow {id}. Cancel the workflow instead.", (await Json(cancel)).GetProperty("error").GetString());
+        Assert.Equal($"This job is a step in workflow {id}. Delete the workflow instead.", (await Json(delete)).GetProperty("error").GetString());
+    }
 }

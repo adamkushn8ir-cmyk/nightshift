@@ -43,6 +43,21 @@ main { max-width: 1120px; margin: 0 auto; padding: 24px 24px 60px; }
   .detail pre { margin: 0 0 10px; font: 13px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
   .detail .label { margin-bottom: 4px; }
   .actions { display: flex; gap: 8px; margin-top: 4px; }
+  .blocked { color: var(--text-muted); }
+  .wfs { display: grid; gap: 10px; }
+  .wf { padding: 14px 18px 16px; }
+  .wf .head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+  .wf .head .gap { flex: 1; }
+  .wf .head .hs-btn { min-height: 34px; padding: 0 14px; font-size: 13px; }
+  .steps { display: flex; align-items: center; gap: 10px; overflow-x: auto; padding: 2px 0 4px; }
+  .steps .col { display: grid; gap: 6px; }
+  .steps .then { color: var(--line-strong); font: 16px var(--font-mono); }
+  .step { display: flex; align-items: center; gap: 8px; padding: 7px 13px 7px 11px; border: 1px solid var(--line); border-radius: var(--radius-pill); background: var(--surface-0); font: 500 12px var(--font-mono); white-space: nowrap; }
+  .step::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: none; }
+  .step span { color: var(--text); }
+  .step.succeeded { border-color: var(--positive); } .step.running { border-color: var(--viz-2); } .step.dead { border-color: var(--negative); }
+  .wf .why { margin-top: 10px; color: var(--negative); font-size: 13px; } .wf .why .mono { margin-right: 6px; }
+  .step.blocked { border-style: dashed; } .step.blocked span, .step.cancelled span { color: var(--text-muted); }
   .empty { color: var(--text-muted); padding: 22px 14px; text-align: center; }
   #problem { color: var(--negative); margin-bottom: 12px; }
   @media (max-width: 720px) { .hide-small { display: none; } .facts { grid-template-columns: repeat(2, auto); } }
@@ -63,8 +78,11 @@ main { max-width: 1120px; margin: 0 auto; padding: 24px 24px 60px; }
 <script>
 const $ = id => document.getElementById(id);
 const esc = text => String(text ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const views = [['all', 'All'], ['pending', 'Waiting'], ['running', 'Running'], ['dead', 'Failed'], ['succeeded', 'Done'], ['cancelled', 'Cancelled'], ['schedules', 'Schedules']];
-const labels = { pending: 'Waiting', running: 'Running', succeeded: 'Done', dead: 'Failed', cancelled: 'Cancelled' };
+const views = [['all', 'All'], ['pending', 'Waiting'], ['running', 'Running'], ['dead', 'Failed'], ['succeeded', 'Done'], ['cancelled', 'Cancelled'], ['workflows', 'Workflows'], ['schedules', 'Schedules']];
+const pages = ['workflows', 'schedules'];
+const labels = { pending: 'Waiting', blocked: 'Blocked', running: 'Running', succeeded: 'Done', dead: 'Failed', cancelled: 'Cancelled' };
+// A workflow's status, as the words and colours a job's status already uses.
+const flowLooks = { waiting: ['pending', 'Waiting'], running: ['running', 'Running'], succeeded: ['succeeded', 'Done'], failed: ['dead', 'Failed'], cancelled: ['cancelled', 'Cancelled'] };
 let view = 'all', open = null, key = '';
 try { key = sessionStorage.getItem('nightshift-key') || ''; } catch { }
 
@@ -103,7 +121,7 @@ function drawStats(stats) {
 
 function drawTabs() {
   const tab = ([id, name]) => `<button data-view="${id}" aria-pressed="${view === id}">${name}</button>`;
-  $('tabs').innerHTML = `<div class="hs-seg">${views.filter(([id]) => id !== 'schedules').map(tab).join('')}</div><span class="gap"></span><div class="hs-seg">${views.filter(([id]) => id === 'schedules').map(tab).join('')}</div>`;
+  $('tabs').innerHTML = `<div class="hs-seg">${views.filter(([id]) => !pages.includes(id)).map(tab).join('')}</div><span class="gap"></span><div class="hs-seg">${views.filter(([id]) => pages.includes(id)).map(tab).join('')}</div>`;
 }
 
 // For a job that calls a web address, where it calls is the useful thing to see.
@@ -119,10 +137,12 @@ function drawJobs(jobs) {
   if (!jobs.length) { $('list').innerHTML = '<div class="empty">None</div>'; return; }
   $('list').innerHTML = `<table class="hs-block"><thead><tr><th>Job</th><th>Type</th><th class="hide-small">Queue</th><th>Status</th><th>Tries</th><th class="hide-small">When</th></tr></thead><tbody>` + jobs.map(job => {
     const when = job.status === 'pending' ? job.runAt : job.finishedAt || job.startedAt || job.createdAt;
-    const row = `<tr class="row" data-id="${job.id}" tabindex="0"><td class="mono">${job.id}</td><td class="mono">${esc(job.type)}${target(job)}</td><td class="mono soft hide-small">${esc(job.queue)}</td>
+    const step = job.workflowId ? `<div class="soft where">step ${esc(job.step)} · workflow ${job.workflowId}</div>` : '';
+    const row = `<tr class="row" data-id="${job.id}" tabindex="0"><td class="mono">${job.id}</td><td class="mono">${esc(job.type)}${target(job)}${step}</td><td class="mono soft hide-small">${esc(job.queue)}</td>
       <td><span class="hs-badge chip ${job.status}">${labels[job.status]}</span></td><td class="mono">${job.attempts} of ${job.maxAttempts}</td><td class="soft hide-small">${ago(when)}</td></tr>`;
     if (open !== job.id) return row;
-    const buttons = [
+    // One step cannot be cancelled or deleted on its own: that is done to its whole workflow.
+    const buttons = job.workflowId ? (job.status === 'dead' ? `<button class="hs-btn hs-btn--primary" data-do="retry">Retry</button>` : '') : [
       ['dead', 'cancelled'].includes(job.status) ? `<button class="hs-btn hs-btn--primary" data-do="retry">Retry</button>` : '',
       job.status === 'pending' ? `<button class="hs-btn" data-do="cancel">Cancel</button>` : '',
       job.status !== 'running' ? `<button class="hs-btn hs-btn--danger" data-do="delete">Delete</button>` : '',
@@ -142,10 +162,45 @@ function drawSchedules(schedules) {
      <td><div class="actions" style="justify-content:flex-end;margin:0"><button class="hs-btn" data-do="run">Run now</button><button class="hs-btn" data-do="${s.enabled ? 'pause' : 'resume'}">${s.enabled ? 'Pause' : 'Resume'}</button><button class="hs-btn hs-btn--danger" data-do="delete">Delete</button></div></td></tr>`).join('') + '</tbody></table>';
 }
 
+// Steps are laid out left to right: each column holds the steps that can start once the columns
+// before it are done. Steps in one column run side by side.
+function columns(steps) {
+  const depth = {};
+  const place = step => depth[step.name] ??= 1 + Math.max(0, ...step.after.map(name => place(steps.find(other => other.name === name))));
+  steps.forEach(place);
+  const laid = [];
+  for (const step of steps) (laid[depth[step.name] - 1] ??= []).push(step);
+  return laid;
+}
+
+function drawWorkflows(workflows) {
+  if (!workflows.length) { $('list').innerHTML = '<div class="empty">None</div>'; return; }
+  $('list').innerHTML = '<div class="wfs">' + workflows.map(flow => {
+    const [look, word] = flowLooks[flow.status], done = flow.steps.filter(step => step.status === 'succeeded').length;
+    const stopped = flow.steps.some(step => ['dead', 'cancelled'].includes(step.status));
+    const waiting = flow.steps.some(step => ['pending', 'blocked'].includes(step.status));
+    const buttons = [
+      stopped ? `<button class="hs-btn hs-btn--primary" data-do="retry">Retry</button>` : '',
+      waiting ? `<button class="hs-btn" data-do="cancel">Cancel</button>` : '',
+      // Delete only once it has stopped moving, so the button does not blink in and out between steps.
+      ['succeeded', 'failed', 'cancelled'].includes(flow.status) && !flow.steps.some(step => step.status === 'running') ? `<button class="hs-btn hs-btn--danger" data-do="delete">Delete</button>` : '',
+    ].join('');
+    const laid = columns(flow.steps).map(column => `<div class="col">${column.map(step =>
+      `<div class="step ${step.status}" title="${esc(labels[step.status] + (step.lastError ? ': ' + step.lastError : ''))}"><span>${esc(step.name)}</span></div>`).join('')}</div>`).join('<span class="then">→</span>');
+    const why = flow.steps.filter(step => step.status === 'dead' && step.lastError).map(step =>
+      `<div class="why"><span class="mono">${esc(step.name)}</span> ${esc(step.lastError.split('\n')[0].slice(0, 160))}</div>`).join('');
+    return `<div class="wf hs-block" data-workflow="${flow.id}" data-name="${esc(flow.name)}">
+      <div class="head"><span class="mono soft">${flow.id}</span><span class="mono">${esc(flow.name)}</span><span class="hs-badge chip ${look}">${word}</span>
+        <span class="soft">${done} of ${flow.steps.length} · ${ago(flow.createdAt)}</span><span class="gap"></span>${buttons}</div>
+      <div class="steps">${laid}</div>${why}</div>`;
+  }).join('') + '</div>';
+}
+
 async function refresh() {
   try {
     drawStats(await call('/stats'));
     if (view === 'schedules') drawSchedules(await call('/schedules'));
+    else if (view === 'workflows') drawWorkflows(await call('/workflows?steps=true&limit=20'));
     else drawJobs(await call('/jobs?limit=60' + (view === 'all' ? '' : '&status=' + view)));
     $('problem').textContent = '';
   } catch (error) { $('problem').textContent = error.message; }
@@ -153,7 +208,16 @@ async function refresh() {
 
 $('tabs').onclick = event => { const b = event.target.closest('button'); if (b) { view = b.dataset.view; open = null; drawTabs(); refresh(); } };
 $('list').onclick = async event => {
-  const button = event.target.closest('button[data-do]'), row = event.target.closest('tr');
+  const button = event.target.closest('button[data-do]'), row = event.target.closest('tr'), flow = event.target.closest('.wf');
+  if (button && flow) {
+    try {
+      const id = flow.dataset.workflow, action = button.dataset.do;
+      if (action === 'delete') { if (confirm(`Delete workflow "${flow.dataset.name}" and all its steps? This can't be undone.`)) await call('/workflows/' + id, 'DELETE'); }
+      else await call(`/workflows/${id}/${action}`, 'POST');
+    } catch (error) { $('problem').textContent = error.message; return; }
+    refresh();
+    return;
+  }
   if (!row) return;
   try {
     if (button && row.dataset.name) {

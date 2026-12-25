@@ -9,7 +9,7 @@ public sealed class ScheduleTests(Db db) : IClassFixture<Db>, IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        await db.Sql("truncate {jobs}");
+        await db.Sql("truncate {jobs} cascade");
         await db.Sql("truncate {schedules}");
     }
 
